@@ -49,6 +49,7 @@ const SEMANTIC_TYPES: &[&str] = &[
     "preproc_def",
     "preproc_ifdef",
     "preproc_if",
+    PREPROC_DIRECTIVE,
     // Declarations
     "function_definition",
     "declaration",
@@ -248,6 +249,24 @@ use intentumdiff_plugin_sdk::ts_convert::{convert_semantic_classed, node_to_cst}
 /// would drop it entirely (issue #4); it is re-inserted as a keyword leaf.
 const ANONYMOUS_MODIFIERS: &[&str] = &["virtual"];
 
+/// Leaf type for the directive word of a conditional block.
+const PREPROC_DIRECTIVE: &str = "preproc_directive";
+
+/// `#ifdef` and `#ifndef` share one grammar node, as do `#elifdef` and `#elifndef`, and
+/// only the anonymous directive token tells them apart. Without it, reversing the
+/// condition gives an identical tree (core issue #396).
+const ANONYMOUS_DIRECTIVES: &[&str] = &["#ifdef", "#ifndef", "#elifdef", "#elifndef"];
+
+/// The grammar names the token without the optional space in `# ifdef`, so the leaf takes
+/// that name and spacing stays out of the hash.
+fn directive_leaf(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
+    CstNode {
+        node_type: PREPROC_DIRECTIVE.to_string(),
+        text: Some(node.kind().to_string()),
+        ..keyword_leaf(node, source)
+    }
+}
+
 fn keyword_leaf(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     CstNode {
         node_type: node.kind().to_string(),
@@ -266,7 +285,8 @@ fn keyword_leaf(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
 //   atomic value so shared leaf hashing includes every source byte (including
 //   prefixes and escapes), rather than only the named children. Read the
 //   original span to bypass the SDK's bounded display-text capture (issue #5).
-// - Re-insert semantic anonymous keywords (ANONYMOUS_MODIFIERS) in source order.
+// - Re-insert semantic anonymous keywords (ANONYMOUS_MODIFIERS) and conditional
+//   directives (ANONYMOUS_DIRECTIVES) in source order.
 fn normalize_cst(node: &mut CstNode, original: tree_sitter::Node<'_>, source: &[u8]) {
     if original.kind() == "char_literal" {
         node.text = Some(original.utf8_text(source).unwrap_or("").to_string());
@@ -284,6 +304,8 @@ fn normalize_cst(node: &mut CstNode, original: tree_sitter::Node<'_>, source: &[
             }
         } else if ANONYMOUS_MODIFIERS.contains(&child.kind()) {
             children.push(keyword_leaf(child, source));
+        } else if ANONYMOUS_DIRECTIVES.contains(&child.kind()) {
+            children.push(directive_leaf(child, source));
         }
     }
     children.extend(named);
@@ -805,6 +827,45 @@ mod tests {
                 parse(new, "cpp").structural_hash,
                 "{new:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reversed_conditional_directives_change_the_tree() {
+        for (language, old, new, directives) in [
+            ("c", "#ifdef X\nint a;\n#endif\n", "#ifndef X\nint a;\n#endif\n", ["#ifdef", "#ifndef"]),
+            ("cpp", "#ifdef X\nint a;\n#endif\n", "#ifndef X\nint a;\n#endif\n", ["#ifdef", "#ifndef"]),
+            (
+                "c",
+                "#if A\nint a;\n#elifdef B\nint b;\n#endif\n",
+                "#if A\nint a;\n#elifndef B\nint b;\n#endif\n",
+                ["#elifdef", "#elifndef"],
+            ),
+            (
+                "cpp",
+                "#if A\nint a;\n#elifdef B\nint b;\n#endif\n",
+                "#if A\nint a;\n#elifndef B\nint b;\n#endif\n",
+                ["#elifdef", "#elifndef"],
+            ),
+        ] {
+            assert_keyword(old, language, PREPROC_DIRECTIVE, directives[0]);
+            assert_keyword(new, language, PREPROC_DIRECTIVE, directives[1]);
+            assert_ne!(
+                parse(old, language).structural_hash,
+                parse(new, language).structural_hash,
+                "{language} {old:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_directive_keeps_block_identity_and_ignores_spacing() {
+        for language in ["c", "cpp"] {
+            let base = parse("#ifdef X\nint a;\n#endif\n", language);
+            let spaced = parse("#  ifdef   X\nint a;\n# endif\n", language);
+            assert_eq!(base.structural_hash, spaced.structural_hash, "{language}");
+            assert_eq!(base.children[0].node_type, "preproc_ifdef");
+            assert_eq!(base.children[0].label, "X");
         }
     }
 
