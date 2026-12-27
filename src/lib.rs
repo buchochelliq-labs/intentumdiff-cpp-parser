@@ -280,6 +280,70 @@ fn keyword_leaf(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     }
 }
 
+/// Node type of the hidden child that puts a node's unnamed tokens into its hash.
+const UNNAMED_TOKENS: &str = "unnamed_tokens";
+
+/// Punctuation: another spelling, or already clear from the node's type.
+const LAYOUT_TOKENS: &[&str] = &["(", ")", "{", "}", "[", "]", "<", ">", ",", ";", ":", "::", "\"", "'", "\n"];
+
+/// The words and marks of `node` that the grammar leaves unnamed, such as `unsigned`, the `class`
+/// of `enum class`, or `&&` in `T &&x`. Only named children reach the tree, so without these
+/// `unsigned int` and `signed int` gave one hash and the edit was called style only (core issue
+/// #401).
+///
+/// The core recovers operators itself, and the tokens of `ANONYMOUS_MODIFIERS` and
+/// `ANONYMOUS_DIRECTIVES` have a leaf of their own, so those are left out.
+fn unnamed_tokens(node: tree_sitter::Node<'_>) -> Option<CstNode> {
+    const RECOVERED_BY_CORE: &[&str] = &["binary", "unary", "update_expression", "assignment"];
+    let kind = node.kind();
+    if RECOVERED_BY_CORE.iter().any(|part| kind.contains(part)) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let words: Vec<&str> = node
+        .children(&mut cursor)
+        .filter(|child| !child.is_named() && !child.is_error() && !child.is_missing())
+        .map(|child| child.kind())
+        .filter(|token| {
+            !(ANONYMOUS_MODIFIERS.contains(token)
+                || ANONYMOUS_DIRECTIVES.contains(token)
+                // `delete[] p` and `delete p` differ only in the brackets.
+                || (LAYOUT_TOKENS.contains(token) && !(kind == "delete_expression" && *token == "["))
+                // `template <class T>` and `template <typename T>` are the same.
+                || (kind.contains("type_parameter") && matches!(*token, "class" | "typename")))
+        })
+        // `enum struct` is `enum class`.
+        .map(|token| if kind == "enum_specifier" && token == "struct" { "class" } else { token })
+        .collect();
+    (!words.is_empty()).then(|| CstNode {
+        node_type: UNNAMED_TOKENS.to_string(),
+        named: false,
+        text: Some(words.join(" ")),
+        start_line: node.start_position().row as u32,
+        start_col: node.start_position().column as u32,
+        end_line: node.end_position().row as u32,
+        end_col: node.end_position().column as u32,
+        children: Vec::new(),
+    })
+}
+
+/// A macro's text without a `//` comment after it, which the grammar takes as part of the text.
+fn without_line_comment(text: &str) -> &str {
+    let (mut quote, mut escaped) = (None, false);
+    for (index, c) in text.char_indices() {
+        match quote {
+            _ if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if text[index..].starts_with("//") => return text[..index].trim_end(),
+            None => {}
+        }
+    }
+    text
+}
+
 // Walk the shared named-only CST alongside the original tree:
 // - C/C++ character prefixes are anonymous grammar tokens. Make the literal an
 //   atomic value so shared leaf hashing includes every source byte (including
@@ -291,6 +355,11 @@ fn normalize_cst(node: &mut CstNode, original: tree_sitter::Node<'_>, source: &[
     if original.kind() == "char_literal" {
         node.text = Some(original.utf8_text(source).unwrap_or("").to_string());
         node.children.clear();
+        return;
+    }
+    if original.kind() == "preproc_arg" {
+        let text = original.utf8_text(source).unwrap_or("");
+        node.text = Some(without_line_comment(text).to_string());
         return;
     }
     let mut named = std::mem::take(&mut node.children).into_iter();
@@ -309,6 +378,10 @@ fn normalize_cst(node: &mut CstNode, original: tree_sitter::Node<'_>, source: &[
         }
     }
     children.extend(named);
+    // Last, so that every other child keeps its position and its id. A leaf's text has the tokens.
+    if !children.is_empty() {
+        children.extend(unnamed_tokens(original));
+    }
     node.children = children;
 }
 
@@ -997,5 +1070,61 @@ mod depth_limit_tests {
     fn json_depth_skips_strings() {
         assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
         assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
+    }
+}
+
+#[cfg(test)]
+mod unnamed_token_tests {
+    use super::*;
+    use crate::exports::intentdiff::plugin::parser::Guest;
+
+    fn hash_of(source: &str, language: &str) -> String {
+        let tree: serde_json::Value =
+            serde_json::from_str(&CppParser::process(source.into(), language.into(), String::new())).unwrap();
+        assert!(tree.get("error").is_none(), "{source}: {tree}");
+        assert!(!tree.to_string().contains(UNNAMED_TOKENS), "{tree}");
+        tree["structural_hash"].as_str().unwrap().to_owned()
+    }
+
+    /// Core issue #401: these pairs gave one hash, so the edit was called style only.
+    #[test]
+    fn words_and_marks_the_grammar_leaves_unnamed_change_the_hash() {
+        for (language, old, new) in [
+            ("c", "typedef unsigned int t;", "typedef signed int t;"),
+            ("c", "void f(unsigned int a) {}", "void f(signed int a) {}"),
+            ("c", "void f() { a.b = 1; }", "void f() { a->b = 1; }"),
+            ("cpp", "enum class E { a };", "enum E { a };"),
+            ("cpp", "void f() { delete[] a; }", "void f() { delete a; }"),
+            ("cpp", "void f(T &a);", "void f(T &&a);"),
+            ("cpp", "void f() { if constexpr (a) b(); }", "void f() { if (a) b(); }"),
+            ("cpp", "inline namespace a { int b; }", "namespace a { int b; }"),
+        ] {
+            assert_ne!(hash_of(old, language), hash_of(new, language), "{old} | {new}");
+        }
+    }
+
+    #[test]
+    fn another_spelling_of_the_same_code_keeps_the_hash() {
+        for (language, old, new) in [
+            ("c", "unsigned int  t;", "unsigned   int t;"),
+            ("c", "#define A 16\n", "#define A 16  // note\n"),
+            ("cpp", "enum class E { a };", "enum struct E { a };"),
+            ("cpp", "template <class T> void f(T t);", "template <typename T> void f(T t);"),
+        ] {
+            assert_eq!(hash_of(old, language), hash_of(new, language), "{old} | {new}");
+        }
+    }
+
+    #[test]
+    fn only_a_comment_is_taken_off_a_macro() {
+        for (text, kept) in [
+            ("16 // note", "16"),
+            ("\"http://a\" // note", "\"http://a\""),
+            ("'\\'' // note", "'\\''"),
+            ("a / b", "a / b"),
+        ] {
+            assert_eq!(without_line_comment(text), kept);
+        }
+        assert_ne!(hash_of("#define A 16\n", "c"), hash_of("#define A 17\n", "c"));
     }
 }
