@@ -327,15 +327,30 @@ fn unnamed_tokens(node: tree_sitter::Node<'_>) -> Option<CstNode> {
     })
 }
 
+/// Length of the raw string that `text` starts with, such as `R"x(a"//b)x"`. Quotes and `//`
+/// inside it are text. `None` when it does not end here.
+fn raw_string_len(text: &str) -> Option<usize> {
+    let open = text.find('(')?;
+    let end = format!("){}\"", text.get(2..open)?);
+    text[open..].find(&end).map(|at| open + at + end.len())
+}
+
 /// A macro's text without a `//` comment after it, which the grammar takes as part of the text.
 fn without_line_comment(text: &str) -> &str {
-    let (mut quote, mut escaped) = (None, false);
+    let (mut quote, mut escaped, mut raw_end) = (None, false, 0);
     for (index, c) in text.char_indices() {
+        if index < raw_end {
+            continue;
+        }
         match quote {
             _ if escaped => escaped = false,
             Some(_) if c == '\\' => escaped = true,
             Some(open) if c == open => quote = None,
             Some(_) => {}
+            None if text[index..].starts_with("R\"") => match raw_string_len(&text[index..]) {
+                Some(len) => raw_end = index + len,
+                None => return text,
+            },
             None if c == '"' || c == '\'' => quote = Some(c),
             None if text[index..].starts_with("//") => return text[..index].trim_end(),
             None => {}
@@ -1122,6 +1137,9 @@ mod unnamed_token_tests {
             ("\"http://a\" // note", "\"http://a\""),
             ("'\\'' // note", "'\\''"),
             ("a / b", "a / b"),
+            ("R\"(a\"//b)\" // note", "R\"(a\"//b)\""),
+            ("u8R\"x(a)\" // b)x\" // note", "u8R\"x(a)\" // b)x\""),
+            ("R\"x(a // b", "R\"x(a // b"),
         ] {
             assert_eq!(without_line_comment(text), kept);
         }
